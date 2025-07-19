@@ -1,0 +1,28 @@
+<!-- index.html -->
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width,initial-scale=1" />
+        <title>Hacker News UI</title>
+        <link rel="stylesheet" href="style.css" />
+    </head>
+    <body>
+        <header>
+            <h1>Hacker News UI</h1>
+            <label for="typeSelector">Show:</label>
+            <select id="typeSelector">
+                <option value="stories" selected>Stories</option>
+                <option value="jobs">Jobs</option>
+                <option value="polls">Polls</option>
+            </select>
+        </header>
+
+        <div id="liveUpdate">New posts available. Click to refresh.</div>
+        <main id="posts"></main>
+        <!-- Sentinel element triggers loading more when in view -->
+        <div id="sentinel"></div>
+
+        <script src="clonernews.js"></script>
+    </body>
+</html>
