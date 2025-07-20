@@ -22,12 +22,10 @@
 
     // Throttling function to prevent API abuse
     function throttle(func, limit) {
-        let inThrottle;
+        let inThrottle = false;
         return function() {
-            const args = arguments;
-            const context = this;
             if (!inThrottle) {
-                func.apply(context, args);
+                func.apply(this, arguments);
                 inThrottle = true;
                 setTimeout(() => inThrottle = false, limit);
             }
@@ -50,7 +48,6 @@
                 const ids = await response.json();
                 return Array.isArray(ids) ? ids : [];
             }
-            // --- polls: fetch recent updates and filter ---
             const response = await fetch(`${API}/updates.json`);
             if (!response.ok) {
                 throw new Error(`HTTP error! status: ${response.status}`);
@@ -73,20 +70,32 @@
 
     async function resetAndLoad() {
         try {
-            postsEl.innerHTML = '<div class="loading">Loading...</div>';
+            postsEl.textContent = '';
+            const loadingDiv = document.createElement('div');
+            loadingDiv.className = 'loading';
+            loadingDiv.textContent = 'Loading...';
+            postsEl.appendChild(loadingDiv);
+
             allIds = await fetchFeedIds();
             idx    = 0;
             fetched.clear();
-            postsEl.innerHTML = '';
+            postsEl.textContent = '';
             banner.style.display = 'none';
             if (allIds.length === 0) {
-                postsEl.innerHTML = '<div class="error">No posts found or error loading data.</div>';
+                const errorDiv = document.createElement('div');
+                errorDiv.className = 'error';
+                errorDiv.textContent = 'No posts found or error loading data.';
+                postsEl.appendChild(errorDiv);
                 return;
             }
             loadBatch();
         } catch (error) {
             console.error('Error in resetAndLoad:', error);
-            postsEl.innerHTML = '<div class="error">Error loading posts. Please try again.</div>';
+            postsEl.textContent = '';
+            const errorDiv = document.createElement('div');
+            errorDiv.className = 'error';
+            errorDiv.textContent = 'Error loading posts. Please try again.';
+            postsEl.appendChild(errorDiv);
         }
     }
 
@@ -100,8 +109,22 @@
                 loading = false;
                 return;
             }
-            
-            await Promise.all(slice.map(renderPost));
+
+            // Fetch all post data for the batch
+            const postsData = await Promise.all(slice.map(async id => {
+                const data = await fetchItem(id);
+                return { id, data };
+            }));
+
+            // Always sort by time (newest first)
+            postsData.sort((a, b) => (b.data?.time || 0) - (a.data?.time || 0));
+
+            // Render in sorted order
+            for (const post of postsData) {
+                if (post.data) {
+                    await renderPost(post.id);
+                }
+            }
             idx += slice.length;
         } catch (error) {
             console.error('Error loading batch:', error);
@@ -124,30 +147,45 @@
 
             const art = document.createElement('article');
             art.className = 'post';
-            
-            const title = data.title || '(no title)';
-            const url = data.url || `https://news.ycombinator.com/item?id=${id}`;
-            const time = new Date(data.time * 1000).toLocaleString();
-            const score = data.score || 0;
-            const descendants = data.descendants || 0;
-            
-            art.innerHTML = `
-                <h2>
-                    <a href="${url}" target="_blank" rel="noopener noreferrer">${title}</a>
-                </h2>
-                <div class="meta">
-                    ${score} points by ${data.by || 'unknown'} &bull;
-                    ${time} &bull;
-                    ${descendants} comments
-                    ${mode === 'polls' ? `&bull; ${data.descendants || 0} votes` : ''}
-                </div>
-                ${data.text ? `<div class="text">${data.text}</div>` : ''}
-                <div id="comments-${id}" class="comments-container"></div>
-            `;
+
+            // Title and link
+            const h2 = document.createElement('h2');
+            const a = document.createElement('a');
+            a.href = data.url || `https://news.ycombinator.com/item?id=${id}`;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.textContent = data.title || '(no title)';
+            h2.appendChild(a);
+            art.appendChild(h2);
+
+            // Meta info
+            const meta = document.createElement('div');
+            meta.className = 'meta';
+            let metaText = `${data.score || 0} points by ${data.by || 'unknown'} \u2022 ${new Date(data.time * 1000).toLocaleString()} \u2022 ${data.descendants || 0} comments`;
+            if (mode === 'polls') {
+                metaText += ` \u2022 ${data.descendants || 0} votes`;
+            }
+            meta.textContent = metaText;
+            art.appendChild(meta);
+
+            // Text (if any)
+            if (data.text) {
+                const textDiv = document.createElement('div');
+                textDiv.className = 'text';
+                textDiv.innerHTML = data.text; // data.text is already sanitized HTML from HN API
+                art.appendChild(textDiv);
+            }
+
+            // Comments container
+            const commentsContainer = document.createElement('div');
+            commentsContainer.id = `comments-${id}`;
+            commentsContainer.className = 'comments-container';
+            art.appendChild(commentsContainer);
+
             postsEl.appendChild(art);
 
             if (data.kids && data.kids.length > 0) {
-                loadComments(data.kids, art.querySelector(`#comments-${id}`));
+                loadComments(data.kids, commentsContainer);
             }
         } catch (error) {
             console.error(`Error rendering post ${id}:`, error);
@@ -164,23 +202,26 @@
                     comments.push(c);
                 }
             }
-            
             comments.sort((a, b) => b.time - a.time);
-            
             for (let c of comments) {
                 const el = document.createElement('div');
                 el.className = 'comment';
-                el.innerHTML = `
-                    <div class="meta">
-                        ${c.by || 'unknown'} &bull;
-                        ${new Date(c.time * 1000).toLocaleString()}
-                    </div>
-                    <div class="comment-text">${c.text || ''}</div>
-                    <div id="comments-${c.id}" class="nested-comments"></div>
-                `;
+                // Use DOM methods for comment content
+                const metaDiv = document.createElement('div');
+                metaDiv.className = 'meta';
+                metaDiv.textContent = `${c.by || 'unknown'} • ${new Date(c.time * 1000).toLocaleString()}`;
+                el.appendChild(metaDiv);
+                const textDiv = document.createElement('div');
+                textDiv.className = 'comment-text';
+                textDiv.innerHTML = c.text || '';
+                el.appendChild(textDiv);
+                const nestedDiv = document.createElement('div');
+                nestedDiv.id = `comments-${c.id}`;
+                nestedDiv.className = 'nested-comments';
+                el.appendChild(nestedDiv);
                 container.appendChild(el);
                 if (c.kids && c.kids.length > 0) {
-                    loadComments(c.kids, el.querySelector(`#comments-${c.id}`));
+                    loadComments(c.kids, nestedDiv);
                 }
             }
         } catch (error) {
