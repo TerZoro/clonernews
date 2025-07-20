@@ -1,26 +1,24 @@
 // clonernews.js
 (() => {
     const API       = 'https://hacker-news.firebaseio.com/v0';
-    const BATCH     = 10;
+    const BATCH     = 15;
     const TYPE_FEED = {
         stories: 'newstories',
-        jobs:    'jobstories',
-        // polls handled specially below
+        jobs:    'jobstories'
     };
 
-    let mode       = 'stories';     // 'stories' | 'jobs' | 'polls'
-    let allIds     = [];
-    let idx        = 0;
-    let fetched    = new Set();
-    let loading    = false;
-    let lastUpdate = 0;
+    let mode    = 'stories';    // 'stories' | 'jobs' | 'polls'
+    let allIds  = [];
+    let idx     = 0;
+    let fetched = new Set();
+    let loading = false;
 
-    const sel       = document.getElementById('typeSelector');
-    const banner    = document.getElementById('liveUpdate');
-    const postsEl   = document.getElementById('posts');
-    const sentinel  = document.getElementById('sentinel');
+    const sel      = document.getElementById('typeSelector');
+    const banner   = document.getElementById('liveUpdate');
+    const postsEl  = document.getElementById('posts');
+    const sentinel = document.getElementById('sentinel');
 
-    // Throttling function to prevent API abuse
+    // Throttle helper
     function throttle(func, limit) {
         let inThrottle = false;
         return function() {
@@ -29,7 +27,7 @@
                 inThrottle = true;
                 setTimeout(() => inThrottle = false, limit);
             }
-        }
+        };
     }
 
     sel.addEventListener('change', () => {
@@ -37,234 +35,226 @@
         resetAndLoad();
     });
 
+    // Fetch feed IDs, with special logic for polls
     async function fetchFeedIds() {
         try {
             if (mode !== 'polls') {
                 const feed = TYPE_FEED[mode];
-                const response = await fetch(`${API}/${feed}.json`);
-                if (!response.ok) {
-                    throw new Error(`HTTP error! status: ${response.status}`);
-                }
-                const ids = await response.json();
+                const res  = await fetch(`${API}/${feed}.json`);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const ids = await res.json();
                 return Array.isArray(ids) ? ids : [];
             }
-            const response = await fetch(`${API}/updates.json`);
-            if (!response.ok) {
-                throw new Error(`HTTP error! status: ${response.status}`);
-            }
-            const upd = await response.json();
+            // polls: fetch newest stories and filter for type==='poll'
+            const res  = await fetch(`${API}/newstories.json`);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const ids = await res.json();
             const pollIds = [];
-            for (let id of upd.items || []) {
+            for (let id of ids) {
+                if (pollIds.length >= BATCH) break;
                 const it = await fetchItem(id);
                 if (it && it.type === 'poll') {
                     pollIds.push(id);
-                    if (pollIds.length >= BATCH) break;
                 }
             }
             return pollIds;
-        } catch (error) {
-            console.error('Error fetching feed IDs:', error);
+        } catch (e) {
+            console.error('fetchFeedIds error:', e);
             return [];
         }
     }
 
+    // Main loader
     async function resetAndLoad() {
         try {
-            postsEl.textContent = '';
-            const loadingDiv = document.createElement('div');
-            loadingDiv.className = 'loading';
-            loadingDiv.textContent = 'Loading...';
-            postsEl.appendChild(loadingDiv);
-
-            allIds = await fetchFeedIds();
+            postsEl.innerHTML = '<div class="loading">Loading...</div>';
+            const ids = await fetchFeedIds();
+            if (!ids.length) {
+                postsEl.innerHTML = '<div class="error">No posts found or error loading data.</div>';
+                return;
+            }
+            allIds = ids;
             idx    = 0;
             fetched.clear();
             postsEl.textContent = '';
             banner.style.display = 'none';
-            if (allIds.length === 0) {
-                const errorDiv = document.createElement('div');
-                errorDiv.className = 'error';
-                errorDiv.textContent = 'No posts found or error loading data.';
-                postsEl.appendChild(errorDiv);
-                return;
-            }
             loadBatch();
-        } catch (error) {
-            console.error('Error in resetAndLoad:', error);
-            postsEl.textContent = '';
-            const errorDiv = document.createElement('div');
-            errorDiv.className = 'error';
-            errorDiv.textContent = 'Error loading posts. Please try again.';
-            postsEl.appendChild(errorDiv);
+        } catch (e) {
+            console.error('resetAndLoad error:', e);
+            postsEl.innerHTML += '<div class="error">Error loading posts. Please try again.</div>';
         }
     }
 
-    const throttledLoadBatch = throttle(async function() {
+    // Batched loading (throttled)
+    const loadBatch = throttle(async () => {
         if (loading) return;
         loading = true;
-
         try {
             const slice = allIds.slice(idx, idx + BATCH);
-            if (slice.length === 0) {
-                loading = false;
-                return;
-            }
+            if (!slice.length) return;
 
-            // Fetch all post data for the batch
-            const postsData = await Promise.all(slice.map(async id => {
-                const data = await fetchItem(id);
-                return { id, data };
-            }));
-
-            // Always sort by time (newest first)
+            // Fetch & sort
+            const postsData = await Promise.all(
+                slice.map(async id => ({ id, data: await fetchItem(id) }))
+            );
             postsData.sort((a, b) => (b.data?.time || 0) - (a.data?.time || 0));
 
-            // Render in sorted order
-            for (const post of postsData) {
-                if (post.data) {
-                    await renderPost(post.id);
+            // Batch DOM insert
+            const frag = document.createDocumentFragment();
+            for (const { id, data } of postsData) {
+                if (data && !data.deleted) {
+                    frag.appendChild(renderPostElement(id, data));
                 }
             }
+            postsEl.appendChild(frag);
             idx += slice.length;
-        } catch (error) {
-            console.error('Error loading batch:', error);
+        } catch (e) {
+            console.error('loadBatch error:', e);
         } finally {
             loading = false;
         }
-    }, 1000); // Throttle to 1 request per second
+    }, 1000);
 
-    async function loadBatch() {
-        await throttledLoadBatch();
-    }
-
-    async function renderPost(id) {
-        if (fetched.has(id)) return;
-        fetched.add(id);
-
-        try {
-            const data = await fetchItem(id);
-            if (!data || data.deleted) return;
-
-            const art = document.createElement('article');
-            art.className = 'post';
-
-            // Title and link
-            const h2 = document.createElement('h2');
-            const a = document.createElement('a');
-            a.href = data.url || `https://news.ycombinator.com/item?id=${id}`;
-            a.target = '_blank';
-            a.rel = 'noopener noreferrer';
-            a.textContent = data.title || '(no title)';
-            h2.appendChild(a);
-            art.appendChild(h2);
-
-            // Meta info
-            const meta = document.createElement('div');
-            meta.className = 'meta';
-            let metaText = `${data.score || 0} points by ${data.by || 'unknown'} \u2022 ${new Date(data.time * 1000).toLocaleString()} \u2022 ${data.descendants || 0} comments`;
-            if (mode === 'polls') {
-                metaText += ` \u2022 ${data.descendants || 0} votes`;
+    // Simple sanitizer
+    function sanitizeHTML(html) {
+        const whitelist = ['b','i','em','strong','a','pre','code','p','ul','ol','li','blockquote'];
+        const div = document.createElement('div');
+        div.innerHTML = html;
+        function walk(node) {
+            if (node.nodeType === 1) {
+                if (!whitelist.includes(node.tagName.toLowerCase())) {
+                    const frag = document.createDocumentFragment();
+                    while (node.firstChild) frag.appendChild(node.firstChild);
+                    node.parentNode.replaceChild(frag, node);
+                } else {
+                    Array.from(node.childNodes).forEach(walk);
+                }
             }
-            meta.textContent = metaText;
-            art.appendChild(meta);
-
-            // Text (if any)
-            if (data.text) {
-                const textDiv = document.createElement('div');
-                textDiv.className = 'text';
-                textDiv.innerHTML = data.text; // data.text is already sanitized HTML from HN API
-                art.appendChild(textDiv);
-            }
-
-            // Comments container
-            const commentsContainer = document.createElement('div');
-            commentsContainer.id = `comments-${id}`;
-            commentsContainer.className = 'comments-container';
-            art.appendChild(commentsContainer);
-
-            postsEl.appendChild(art);
-
-            if (data.kids && data.kids.length > 0) {
-                loadComments(data.kids, commentsContainer);
-            }
-        } catch (error) {
-            console.error(`Error rendering post ${id}:`, error);
         }
+        Array.from(div.childNodes).forEach(walk);
+        return div.innerHTML;
     }
 
+    // Create post element
+    function renderPostElement(id, data) {
+        const art = document.createElement('article');
+        art.className = 'post';
+
+        const h2 = document.createElement('h2');
+        const a  = document.createElement('a');
+        a.href   = data.url || `https://news.ycombinator.com/item?id=${id}`;
+        a.target = '_blank';
+        a.rel    = 'noopener noreferrer';
+        a.textContent = data.title || '(no title)';
+        h2.appendChild(a);
+        art.appendChild(h2);
+
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+        let text = `${data.score || 0} points by ${data.by || 'unknown'} • `
+                 + `${new Date(data.time * 1000).toLocaleString()} • `
+                 + `${data.descendants || 0} comments`;
+        if (mode === 'polls') text += ` • ${data.descendants || 0} votes`;
+        meta.textContent = text;
+        art.appendChild(meta);
+
+        if (data.text) {
+            const txt = document.createElement('div');
+            txt.className = 'text';
+            txt.innerHTML = sanitizeHTML(data.text);
+            art.appendChild(txt);
+        }
+
+        const commentsContainer = document.createElement('div');
+        commentsContainer.id        = `comments-${id}`;
+        commentsContainer.className = 'comments-container';
+        art.appendChild(commentsContainer);
+
+        // Defer comment loading to after insertion
+        setTimeout(() => {
+            if (data.kids) loadComments(data.kids, commentsContainer);
+        }, 0);
+
+        return art;
+    }
+
+    // Load comments in parallel
     async function loadComments(ids, container) {
         try {
-            // Sort comments by time (newest first)
-            const comments = [];
-            for (let cid of ids) {
-                const c = await fetchItem(cid);
-                if (c && !c.deleted) {
-                    comments.push(c);
-                }
-            }
-            comments.sort((a, b) => b.time - a.time);
-            for (let c of comments) {
+            const items = await Promise.all(ids.map(fetchItem));
+            const comments = items
+                .filter(c => c && !c.deleted)
+                .sort((a, b) => b.time - a.time);
+
+            const frag = document.createDocumentFragment();
+            for (const c of comments) {
                 const el = document.createElement('div');
                 el.className = 'comment';
-                // Use DOM methods for comment content
-                const metaDiv = document.createElement('div');
-                metaDiv.className = 'meta';
-                metaDiv.textContent = `${c.by || 'unknown'} • ${new Date(c.time * 1000).toLocaleString()}`;
-                el.appendChild(metaDiv);
-                const textDiv = document.createElement('div');
-                textDiv.className = 'comment-text';
-                textDiv.innerHTML = c.text || '';
-                el.appendChild(textDiv);
-                const nestedDiv = document.createElement('div');
-                nestedDiv.id = `comments-${c.id}`;
-                nestedDiv.className = 'nested-comments';
-                el.appendChild(nestedDiv);
-                container.appendChild(el);
-                if (c.kids && c.kids.length > 0) {
-                    loadComments(c.kids, nestedDiv);
-                }
+
+                const m = document.createElement('div');
+                m.className = 'meta';
+                m.textContent = `${c.by || 'unknown'} • ${new Date(c.time * 1000).toLocaleString()}`;
+                el.appendChild(m);
+
+                const t = document.createElement('div');
+                t.className = 'comment-text';
+                t.innerHTML = sanitizeHTML(c.text || '');
+                el.appendChild(t);
+
+                const nested = document.createElement('div');
+                nested.id       = `comments-${c.id}`;
+                nested.className = 'nested-comments';
+                el.appendChild(nested);
+
+                frag.appendChild(el);
+                if (c.kids) loadComments(c.kids, nested);
             }
-        } catch (error) {
-            console.error('Error loading comments:', error);
+            container.appendChild(frag);
+        } catch (e) {
+            console.error('loadComments error:', e);
         }
     }
 
+    // Fetch any item
     async function fetchItem(id) {
         try {
-            const response = await fetch(`${API}/item/${id}.json`);
-            if (!response.ok) {
-                throw new Error(`HTTP error! status: ${response.status}`);
-            }
-            return await response.json();
-        } catch (error) {
-            console.error(`Error fetching item ${id}:`, error);
+            const res = await fetch(`${API}/item/${id}.json`);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            return await res.json();
+        } catch (e) {
+            console.error(`fetchItem(${id}) error:`, e);
             return null;
         }
     }
 
-    // infinite scroll
-    new IntersectionObserver(e => {
-        if (e[0].isIntersecting) loadBatch();
-    }, { rootMargin: '200px' })
-    .observe(sentinel);
+    // Infinite scroll
+    new IntersectionObserver(entries => {
+        if (entries[0].isIntersecting) loadBatch();
+    }, { rootMargin: '200px' }).observe(sentinel);
 
-    // live-update banner with throttling
+    // Live-update check
     const checkForUpdates = throttle(async () => {
         try {
             const fresh = await fetchFeedIds();
-            if (fresh.length > 0 && fresh[0] && !fetched.has(fresh[0])) {
-                banner.style.display = 'block';
-                banner.textContent = `New posts available (${fresh.length} new). Click to refresh.`;
+            if (fresh[0] && !fetched.has(fresh[0])) {
+                banner.style.display  = 'block';
+                banner.textContent    = `New posts available (${fresh.length} new). Click to refresh.`;
             }
-        } catch (error) {
-            console.error('Error checking for updates:', error);
+        } catch (e) {
+            console.error('checkForUpdates error:', e);
         }
-    }, 5000); // Check every 5 seconds
-
-    setInterval(checkForUpdates, 5000);
+    }, 5000);
 
     banner.addEventListener('click', resetAndLoad);
 
-    // start
-    resetAndLoad();
+    // Bootstrap: handle immediate or deferred start
+    function boot() {
+        resetAndLoad();
+        setInterval(checkForUpdates, 5000);
+    }
+    if (document.readyState !== 'loading') {
+        boot();
+    } else {
+        document.addEventListener('DOMContentLoaded', boot);
+    }
 })();
