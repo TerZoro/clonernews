@@ -1,22 +1,25 @@
-// clonernews.js
 (() => {
-    const API       = 'https://hacker-news.firebaseio.com/v0';
-    const BATCH     = 15;
+    const API = 'https://hacker-news.firebaseio.com/v0';
+    const BATCH = 15;
     const TYPE_FEED = {
         stories: 'newstories',
-        jobs:    'jobstories'
+        jobs: 'jobstories'
     };
 
-    let mode    = 'stories';    // 'stories' | 'jobs' | 'polls'
-    let allIds  = [];
-    let idx     = 0;
-    let fetched = new Set();
+    let mode = 'stories';
+    let allIds = [];
+    let idx = 0;
     let loading = false;
+    let fetched = new Set();
 
-    const sel      = document.getElementById('typeSelector');
-    const banner   = document.getElementById('liveUpdate');
-    const postsEl  = document.getElementById('posts');
+    const sel = document.getElementById('typeSelector');
+    const banner = document.getElementById('liveUpdate');
+    const postsEl = document.getElementById('posts');
     const sentinel = document.getElementById('sentinel');
+
+    // Simple cache
+    const cache = new Map();
+    const CACHE_DURATION = 5 * 60 * 1000; // 5 minutes
 
     // Throttle helper
     function throttle(func, limit) {
@@ -30,93 +33,264 @@
         };
     }
 
+    // URL state management
+    function updateURL() {
+        const url = new URL(window.location);
+        url.searchParams.set('mode', mode);
+        window.history.replaceState({}, '', url);
+    }
+
+    function loadModeFromURL() {
+        const url = new URL(window.location);
+        const urlMode = url.searchParams.get('mode');
+        if (urlMode && ['stories', 'jobs', 'polls'].includes(urlMode)) {
+            mode = urlMode;
+            sel.value = mode;
+        }
+    }
+
     sel.addEventListener('change', () => {
         mode = sel.value;
+        updateURL();
+        cache.clear();
         resetAndLoad();
     });
 
-    // Fetch feed IDs, with special logic for polls
-    async function fetchFeedIds() {
+    // Fetch item with caching
+    async function fetchItem(id) {
+        const cached = cache.get(id);
+        if (cached && Date.now() - cached.timestamp < CACHE_DURATION) {
+            return cached.data;
+        }
+
         try {
-            if (mode !== 'polls') {
-                const feed = TYPE_FEED[mode];
-                const res  = await fetch(`${API}/${feed}.json`);
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                const ids = await res.json();
-                return Array.isArray(ids) ? ids : [];
+            const response = await fetch(`${API}/item/${id}.json`);
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
             }
-            // polls: fetch newest stories and filter for type==='poll'
-            const res  = await fetch(`${API}/newstories.json`);
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const ids = await res.json();
-            const pollIds = [];
-            for (let id of ids) {
-                if (pollIds.length >= BATCH) break;
-                const it = await fetchItem(id);
-                if (it && it.type === 'poll') {
-                    pollIds.push(id);
-                }
+            const item = await response.json();
+            
+            if (item) {
+                cache.set(id, {
+                    data: item,
+                    timestamp: Date.now()
+                });
             }
-            return pollIds;
-        } catch (e) {
-            console.error('fetchFeedIds error:', e);
+            return item;
+        } catch (error) {
+            console.error(`fetchItem(${id}) error:`, error);
+            return null;
+        }
+    }
+
+    // Generate ID range from maxitem (ONLY for polls)
+    async function generateIdRange(count = 1000) {
+        try {
+            const maxItemId = await fetch(`${API}/maxitem.json`).then(res => res.json());
+            
+            if (!maxItemId || typeof maxItemId !== 'number') {
+                console.error("Failed to fetch max item ID");
+                return [];
+            }
+
+            console.log(`Max item ID: ${maxItemId}, generating ${count} IDs`);
+            
+            const itemIds = [];
+            for (let i = 0; i < count; i++) {
+                const currentId = maxItemId - i;
+                if (currentId <= 0) break;
+                itemIds.push(currentId);
+            }
+            
+            return itemIds;
+        } catch (error) {
+            console.error('generateIdRange error:', error);
             return [];
         }
     }
 
-    // Main loader
-    async function resetAndLoad() {
+    // Fetch polls using ID range approach (ONLY for polls)
+    async function fetchPollsFromIdRange() {
+        console.log('Fetching polls using ID range approach...');
+        
         try {
-            postsEl.innerHTML = '<div class="loading">Loading...</div>';
-            const ids = await fetchFeedIds();
-            if (!ids.length) {
-                postsEl.innerHTML = '<div class="error">No posts found or error loading data.</div>';
-                return;
+            // Generate a range of recent IDs
+            const allIds = await generateIdRange(1000); // Check last 1000 items
+            if (allIds.length === 0) {
+                console.log('No IDs generated');
+                return [];
             }
-            allIds = ids;
-            idx    = 0;
-            fetched.clear();
-            postsEl.textContent = '';
-            banner.style.display = 'none';
-            loadBatch();
-        } catch (e) {
-            console.error('resetAndLoad error:', e);
-            postsEl.innerHTML += '<div class="error">Error loading posts. Please try again.</div>';
+
+            console.log(`Generated ${allIds.length} IDs, now filtering for polls...`);
+            
+            const pollIds = [];
+            const batchSize = 20; // Process in smaller batches to avoid overwhelming API
+            
+            // Process IDs in batches
+            for (let i = 0; i < allIds.length && pollIds.length < 50; i += batchSize) {
+                const batch = allIds.slice(i, i + batchSize);
+                console.log(`Processing batch ${Math.floor(i/batchSize) + 1}, IDs ${batch[0]} to ${batch[batch.length-1]}`);
+                
+                // Fetch all items in this batch in parallel
+                const items = await Promise.all(
+                    batch.map(async id => {
+                        try {
+                            const item = await fetchItem(id);
+                            return { id, item };
+                        } catch (e) {
+                            return { id, item: null };
+                        }
+                    })
+                );
+                
+                // Filter for polls
+                const batchPolls = items
+                    .filter(({ item }) => item && item.type === 'poll')
+                    .map(({ id }) => id);
+                
+                pollIds.push(...batchPolls);
+                
+                if (batchPolls.length > 0) {
+                    console.log(`Found ${batchPolls.length} polls in this batch: ${batchPolls}`);
+                }
+                
+                // Add small delay between batches
+                if (i + batchSize < allIds.length && pollIds.length < 50) {
+                    await new Promise(resolve => setTimeout(resolve, 200));
+                }
+            }
+
+            console.log(`Finished processing. Found ${pollIds.length} polls total`);
+            return pollIds; // Already in newest-first order
+        } catch (error) {
+            console.error('fetchPollsFromIdRange error:', error);
+            return [];
         }
     }
 
-    // Batched loading (throttled)
-    const loadBatch = throttle(async () => {
+    // Fetch feed IDs
+    async function fetchFeedIds() {
+        console.log(`=== Fetching feed IDs for mode: ${mode} ===`);
+        
+        try {
+            if (mode === 'polls') {
+                // Use ID range approach ONLY for polls
+                return await fetchPollsFromIdRange();
+            } else {
+                // Use regular endpoints for stories and jobs
+                const feed = TYPE_FEED[mode];
+                console.log(`Fetching ${feed}...`);
+                const response = await fetch(`${API}/${feed}.json`);
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}`);
+                }
+                const ids = await response.json();
+                console.log(`Got ${ids?.length || 0} ${mode} IDs`);
+                return Array.isArray(ids) ? ids : [];
+            }
+        } catch (error) {
+            console.error('fetchFeedIds error:', error);
+            return [];
+        }
+    }
+
+    // Main reset and load function
+    async function resetAndLoad() {
+        console.log(`=== RESET AND LOAD: ${mode} ===`);
+        
+        try {
+            loading = false;
+            postsEl.innerHTML = '<div class="loading">Loading...</div>';
+            banner.style.display = 'none';
+            
+            const ids = await fetchFeedIds();
+            
+            if (!ids || ids.length === 0) {
+                console.log('No IDs found');
+                postsEl.innerHTML = '<div class="error">No posts found. Please try again.</div>';
+                return;
+            }
+
+            console.log(`Got ${ids.length} IDs, starting to load posts...`);
+            allIds = ids;
+            idx = 0;
+            fetched.clear();
+            postsEl.innerHTML = '';
+            
+            await loadBatch();
+        } catch (error) {
+            console.error('resetAndLoad error:', error);
+            postsEl.innerHTML = '<div class="error">Error loading posts. Please try again.</div>';
+        }
+    }
+
+    // Load batch of posts
+    async function loadBatch() {
         if (loading) return;
+        
         loading = true;
+        console.log(`=== LOADING BATCH starting at index ${idx} ===`);
+        
         try {
             const slice = allIds.slice(idx, idx + BATCH);
-            if (!slice.length) return;
-
-            // Fetch & sort
-            const postsData = await Promise.all(
-                slice.map(async id => ({ id, data: await fetchItem(id) }))
-            );
-            postsData.sort((a, b) => (b.data?.time || 0) - (a.data?.time || 0));
-
-            // Batch DOM insert
-            const frag = document.createDocumentFragment();
-            for (const { id, data } of postsData) {
-                if (data && !data.deleted) {
-                    frag.appendChild(renderPostElement(id, data));
-                }
+            if (slice.length === 0) {
+                console.log('No more items to load');
+                return;
             }
-            postsEl.appendChild(frag);
+
+            console.log(`Loading ${slice.length} items:`, slice);
+
+            const postsData = await Promise.all(
+                slice.map(async id => {
+                    try {
+                        const data = await fetchItem(id);
+                        return { id, data };
+                    } catch (e) {
+                        return { id, data: null };
+                    }
+                })
+            );
+
+            const validPosts = postsData.filter(({ data }) => data && !data.deleted);
+            console.log(`Successfully loaded ${validPosts.length} valid posts out of ${slice.length} attempted`);
+
+            if (validPosts.length === 0) {
+                idx += slice.length;
+                if (idx < allIds.length) {
+                    setTimeout(() => loadBatch(), 100);
+                } else if (postsEl.children.length === 0) {
+                    postsEl.innerHTML = '<div class="error">No valid posts found. Please try again.</div>';
+                }
+                return;
+            }
+
+            // Sort by time (newest first)
+            validPosts.sort((a, b) => (b.data.time || 0) - (a.data.time || 0));
+
+            const fragment = document.createDocumentFragment();
+            validPosts.forEach(({ id, data }) => {
+                fetched.add(id);
+                fragment.appendChild(renderPostElement(id, data));
+            });
+            
+            postsEl.appendChild(fragment);
             idx += slice.length;
-        } catch (e) {
-            console.error('loadBatch error:', e);
+            
+            console.log(`Batch complete. Rendered ${validPosts.length} posts. Next index: ${idx}`);
+        } catch (error) {
+            console.error('loadBatch error:', error);
+            if (postsEl.children.length === 0) {
+                postsEl.innerHTML = '<div class="error">Error loading posts. Please try again.</div>';
+            }
         } finally {
             loading = false;
         }
-    }, 1000);
+    }
 
-    // Simple sanitizer
+    const throttledLoadBatch = throttle(loadBatch, 1000);
+
     function sanitizeHTML(html) {
+        if (!html) return '';
         const whitelist = ['b','i','em','strong','a','pre','code','p','ul','ol','li','blockquote'];
         const div = document.createElement('div');
         div.innerHTML = html;
@@ -135,50 +309,54 @@
         return div.innerHTML;
     }
 
-    // Create post element
     function renderPostElement(id, data) {
-        const art = document.createElement('article');
-        art.className = 'post';
+        const article = document.createElement('article');
+        article.className = 'post';
 
         const h2 = document.createElement('h2');
-        const a  = document.createElement('a');
-        a.href   = data.url || `https://news.ycombinator.com/item?id=${id}`;
-        a.target = '_blank';
-        a.rel    = 'noopener noreferrer';
-        a.textContent = data.title || '(no title)';
-        h2.appendChild(a);
-        art.appendChild(h2);
+        const link = document.createElement('a');
+        link.href = data.url || `https://news.ycombinator.com/item?id=${id}`;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = data.title || '(no title)';
+        h2.appendChild(link);
+        article.appendChild(h2);
 
         const meta = document.createElement('div');
         meta.className = 'meta';
-        let text = `${data.score || 0} points by ${data.by || 'unknown'} • `
-                 + `${new Date(data.time * 1000).toLocaleString()} • `
-                 + `${data.descendants || 0} comments`;
-        if (mode === 'polls') text += ` • ${data.descendants || 0} votes`;
-        meta.textContent = text;
-        art.appendChild(meta);
+        let metaText = `${data.score || 0} points by ${data.by || 'unknown'} • `;
+        metaText += `${new Date(data.time * 1000).toLocaleString()} • `;
+        metaText += `${data.descendants || 0} comments`;
+        if (mode === 'polls') {
+            metaText += ` • poll`;
+            if (data.parts && data.parts.length > 0) {
+                metaText += ` (${data.parts.length} options)`;
+            }
+        }
+        meta.textContent = metaText;
+        article.appendChild(meta);
 
         if (data.text) {
-            const txt = document.createElement('div');
-            txt.className = 'text';
-            txt.innerHTML = sanitizeHTML(data.text);
-            art.appendChild(txt);
+            const textDiv = document.createElement('div');
+            textDiv.className = 'text';
+            textDiv.innerHTML = sanitizeHTML(data.text);
+            article.appendChild(textDiv);
         }
 
         const commentsContainer = document.createElement('div');
-        commentsContainer.id        = `comments-${id}`;
+        commentsContainer.id = `comments-${id}`;
         commentsContainer.className = 'comments-container';
-        art.appendChild(commentsContainer);
+        article.appendChild(commentsContainer);
 
-        // Defer comment loading to after insertion
         setTimeout(() => {
-            if (data.kids) loadComments(data.kids, commentsContainer);
+            if (data.kids && data.kids.length > 0) {
+                loadComments(data.kids, commentsContainer);
+            }
         }, 0);
 
-        return art;
+        return article;
     }
 
-    // Load comments in parallel
     async function loadComments(ids, container) {
         try {
             const items = await Promise.all(ids.map(fetchItem));
@@ -202,12 +380,14 @@
                 el.appendChild(t);
 
                 const nested = document.createElement('div');
-                nested.id       = `comments-${c.id}`;
+                nested.id = `comments-${c.id}`;
                 nested.className = 'nested-comments';
                 el.appendChild(nested);
 
                 frag.appendChild(el);
-                if (c.kids) loadComments(c.kids, nested);
+                if (c.kids && c.kids.length > 0) {
+                    loadComments(c.kids, nested);
+                }
             }
             container.appendChild(frag);
         } catch (e) {
@@ -215,46 +395,30 @@
         }
     }
 
-    // Fetch any item
-    async function fetchItem(id) {
-        try {
-            const res = await fetch(`${API}/item/${id}.json`);
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            return await res.json();
-        } catch (e) {
-            console.error(`fetchItem(${id}) error:`, e);
-            return null;
+    // Infinite scroll observer
+    const observer = new IntersectionObserver(entries => {
+        if (entries[0].isIntersecting && !loading) {
+            console.log('Sentinel visible, loading more...');
+            throttledLoadBatch();
         }
-    }
+    }, { rootMargin: '200px' });
+    
+    observer.observe(sentinel);
 
-    // Infinite scroll
-    new IntersectionObserver(entries => {
-        if (entries[0].isIntersecting) loadBatch();
-    }, { rootMargin: '200px' }).observe(sentinel);
-
-    // Live-update check
-    const checkForUpdates = throttle(async () => {
-        try {
-            const fresh = await fetchFeedIds();
-            if (fresh[0] && !fetched.has(fresh[0])) {
-                banner.style.display  = 'block';
-                banner.textContent    = `New posts available (${fresh.length} new). Click to refresh.`;
-            }
-        } catch (e) {
-            console.error('checkForUpdates error:', e);
-        }
-    }, 5000);
-
+    // Banner click handler
     banner.addEventListener('click', resetAndLoad);
 
-    // Bootstrap: handle immediate or deferred start
-    function boot() {
+    // Initialize
+    function init() {
+        console.log('=== INITIALIZING ===');
+        loadModeFromURL();
         resetAndLoad();
-        setInterval(checkForUpdates, 5000);
     }
-    if (document.readyState !== 'loading') {
-        boot();
+
+    // Start when DOM is ready
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
     } else {
-        document.addEventListener('DOMContentLoaded', boot);
+        init();
     }
 })();
